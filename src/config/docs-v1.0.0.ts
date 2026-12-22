@@ -58,7 +58,8 @@ export const docsConfigV100 = {
       title: "Architecture",
       items: [
         { title: "System Overview", href: "/docs/architecture/system-overview" },
-        { title: "Microservices", href: "/docs/architecture/microservices" },
+        { title: "Service Boundaries", href: "/docs/architecture/microservices" },
+        { title: "System Workflows", href: "/docs/architecture/workflows" },
         { title: "Communication", href: "/docs/architecture/communication" },
       ],
     },

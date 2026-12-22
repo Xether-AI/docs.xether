@@ -52,6 +52,18 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
       title: "Executions API",
       description: "Monitor and manage pipeline executions with the Xether AI REST API.",
     },
+    "architecture/system-overview": {
+      title: "System Overview",
+      description: "Production system architecture of Xether AI across Phases 1-6b.",
+    },
+    "architecture/microservices": {
+      title: "Service Boundaries",
+      description: "Modular monolith and cross-service boundaries across Xether AI services.",
+    },
+    "architecture/workflows": {
+      title: "System Workflows",
+      description: "All 10 end-to-end architectural workflows across Auth, Storage, Pipelines, Models, Notifications, and Billing.",
+    },
   };
 
   const metadata = metadataMap[path] || {
@@ -99,6 +111,9 @@ export async function generateStaticParams() {
     { slug: ["datasets", "versioning"] },
     { slug: ["datasets", "metadata"] },
     { slug: ["datasets", "lineage"] },
+    { slug: ["architecture", "system-overview"] },
+    { slug: ["architecture", "microservices"] },
+    { slug: ["architecture", "workflows"] },
     { slug: ["sdk", "python"] },
     { slug: ["sdk", "javascript"] },
     { slug: ["sdk", "go"] },
