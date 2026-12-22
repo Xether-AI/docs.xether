@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Badge } from '@/components/ui/Badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/shadcn-card';
@@ -16,19 +16,9 @@ interface APIVersion {
 export function APIVersionSelector() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const [currentVersion, setCurrentVersion] = useState(() => {
-    const version = searchParams.get('version');
-    return (version && apiConfigs[version]) ? version : defaultAPIVersion;
-  });
+  const versionParam = searchParams.get('version');
+  const currentVersion = (versionParam && apiConfigs[versionParam]) ? versionParam : defaultAPIVersion;
   const [isOpen, setIsOpen] = useState(false);
-
-  useEffect(() => {
-    const version = searchParams.get('version');
-    const newVersion = (version && apiConfigs[version]) ? version : defaultAPIVersion;
-    if (newVersion !== currentVersion) {
-      setCurrentVersion(newVersion);
-    }
-  }, [searchParams, currentVersion]);
 
   const handleVersionChange = (version: string) => {
     const params = new URLSearchParams(searchParams.toString());

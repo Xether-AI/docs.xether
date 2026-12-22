@@ -2,7 +2,7 @@ import React from "react";
 
 interface StructuredDataProps {
   type: "WebSite" | "WebPage" | "TechArticle" | "Organization";
-  data: Record<string, any>;
+  data: Record<string, unknown>;
 }
 
 export function StructuredData({ type, data }: StructuredDataProps) {

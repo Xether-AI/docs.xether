@@ -1,8 +1,8 @@
 import { MetadataRoute } from "next";
-import { docsConfig } from "@/config/docs";
+import { docsConfig, type NavItem } from "@/config/docs";
 import { versions } from "@/config/versions";
 
-function extractUrls(items: any[]): string[] {
+function extractUrls(items: NavItem[]): string[] {
   const urls: string[] = [];
   
   for (const item of items) {
