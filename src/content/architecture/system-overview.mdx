@@ -1,657 +1,126 @@
 ---
 title: System Overview
-description: High-level architecture overview of the Xether AI platform
+description: Production system architecture of Xether AI across Phases 1-6b
 ---
 
 # System Overview
 
-Xether AI is a cloud-native data processing and machine learning platform built on a microservices architecture. The system is designed for scalability, reliability, and ease of use, enabling organizations to build, deploy, and manage data pipelines and ML models at scale.
+Xether AI is a multi-tenant data and AI platform spanning client interfaces, a modular monolithic control plane, a brokered Go object-storage plane, and a streaming Python execution engine. Every API route and database query is tenant-isolated under PostgreSQL `FORCE ROW LEVEL SECURITY` (`app.current_org_id`).
 
-## Architecture Principles
+## 1. System Context
 
-### Cloud-Native Design
-- Containerized services using Docker
-- Orchestrated deployment with Kubernetes
-- Horizontal scalability with auto-scaling
-- Multi-region deployment capability
-
-### Microservices Architecture
-- Loosely coupled services
-- Independent deployment and scaling
-- Service discovery and load balancing
-- Fault isolation and resilience
-
-### Event-Driven Processing
-- Asynchronous message passing
-- Event sourcing for audit trails
-- Real-time data streaming
-- Backpressure handling
-
-### Security First
-- Zero-trust network architecture
-- End-to-end encryption
-- Fine-grained access control
-- Comprehensive audit logging
-
-## High-Level Architecture
+Who interacts with Xether AI and what internal services and external integrations compose the platform:
 
 ```mermaid
-graph TB
-    subgraph "Client Layer"
-        WEB[Web Interface]
-        SDK[SDKs & APIs]
-        CLI[CLI Tools]
-    end
-    
-    subgraph "API Gateway"
-        GATEWAY[API Gateway]
-        AUTH[Authentication Service]
-        RATE[Rate Limiting]
-    end
-    
-    subgraph "Core Services"
-        PIPELINE[Pipeline Service]
-        DATASET[Dataset Service]
-        EXECUTION[Execution Service]
-        ML[ML Services]
-    end
-    
-    subgraph "Data Layer"
-        META[Metadata Store]
-        DATA[Data Storage]
-        CACHE[Cache Layer]
-        QUEUE[Message Queue]
-    end
-    
-    subgraph "Infrastructure"
-        K8S[Kubernetes Cluster]
-        MONITOR[Monitoring & Logging]
-        SECURITY[Security Services]
-    end
-    
-    WEB --> GATEWAY
-    SDK --> GATEWAY
-    CLI --> GATEWAY
-    
-    GATEWAY --> AUTH
-    GATEWAY --> RATE
-    GATEWAY --> PIPELINE
-    GATEWAY --> DATASET
-    GATEWAY --> EXECUTION
-    GATEWAY --> ML
-    
-    PIPELINE --> META
-    PIPELINE --> QUEUE
-    DATASET --> META
-    DATASET --> DATA
-    EXECUTION --> META
-    EXECUTION --> CACHE
-    ML --> META
-    ML --> DATA
-    
-    PIPELINE --> K8S
-    EXECUTION --> K8S
-    ML --> K8S
-    
-    K8S --> MONITOR
-    K8S --> SECURITY
+flowchart LR
+    Visitors["Public Visitors"] -->|"HTTPS Browser"| Web["Marketing Website (Next)"]
+    Users["Workspace Users and Admins"] -->|"HTTPS Cookie / JWT"| Front["Main Frontend (Next 16)"]
+    DevUsers["Engineers and Automation"] -->|"HTTPS API Key (xth_live_...)"| API["Main Backend (FastAPI Modular Monolith)"]
+    Web -->|"Demo & Sales Forms"| API
+    Front -->|"HTTPS REST + Live SSE"| API
+    API -->|"RLS SQL (AsyncPG)"| PG["PostgreSQL 16 (FORCE RLS + Vaulted Secrets)"]
+    API -->|"Revocation, OTP, EmailWorker & SSE"| Redis["Redis 7"]
+    API -->|"Auth gRPC (9090) & Quota HTTP (8080)"| Store["Artifact Storage (Go Gin + gRPC)"]
+    API -->|"Durable Outbox & Event Consumers"| NATS["NATS 2.10 JetStream"]
+    API -->|"SMTP Delivery (EmailWorker)"| SMTP["SMTP Relay"]
+    API -->|"Checkout, Portal & Meter Sync"| Stripe["Stripe Billing API"]
+    API -->|"OAuth2 / OIDC Identity"| IdP["Google / GitHub / GitLab / Enterprise SSO"]
+    API -->|"SSRF-Guarded Inference Proxy"| Models["External / Hosted Model Runtimes"]
+    NATS -->|"Pull Consumers"| Pipe["Main Pipeline (Prefect 3 + Polars + DuckDB)"]
+    Pipe -->|"ArtifactStorageBroker (Service JWT gRPC/HTTP)"| Store
+    Pipe -->|"Streaming Read/Write & Stage Checkpoints"| Lake["MinIO / S3 (5 Segregated Buckets)"]
+    Store -->|"Presigned S3 + Quota Guard"| Lake
+    Store -->|"Artifacts & Quotas"| PG
+    Pipe -->|"Vault-Decrypted Connector Reads"| Sources["External Sources (Postgres, Snowflake, S3, REST)"]
 ```
 
-## Core Components
+## 2. Canonical Data Model
 
-### API Gateway
-The single entry point for all client requests, handling authentication, rate limiting, request routing, and response aggregation.
-
-**Responsibilities:**
-- Request authentication and authorization
-- Rate limiting and quota management
-- Request routing to appropriate services
-- Response caching and compression
-- API versioning and backward compatibility
-
-### Pipeline Service
-Manages the creation, configuration, and orchestration of data processing pipelines.
-
-**Responsibilities:**
-- Pipeline definition and validation
-- Stage composition and dependency resolution
-- Scheduling and trigger management
-- Pipeline versioning and lifecycle management
-
-### Dataset Service
-Handles dataset management, versioning, and metadata operations.
-
-**Responsibilities:**
-- Dataset creation and schema management
-- Version control and lineage tracking
-- Access control and permissions
-- Data discovery and search
-
-### Execution Service
-Manages the execution of pipelines and provides monitoring capabilities.
-
-**Responsibilities:**
-- Job scheduling and resource allocation
-- Execution monitoring and status tracking
-- Log collection and aggregation
-- Error handling and retry logic
-
-### ML Services
-Provides machine learning capabilities including outlier detection, synthetic data generation, and model management.
-
-**Responsibilities:**
-- Model training and inference
-- Feature engineering and preprocessing
-- Model versioning and deployment
-- Performance monitoring and drift detection
-
-## Data Flow
-
-### Pipeline Execution Flow
+Core tenant-scoped entities persisted in PostgreSQL through migration `20261220_notifications`:
 
 ```mermaid
-sequenceDiagram
-    participant Client
-    participant API Gateway
-    participant Pipeline Service
-    participant Execution Service
-    participant Data Store
-    participant ML Services
-    
-    Client->>API Gateway: Create Pipeline
-    API Gateway->>Pipeline Service: Validate & Store
-    Pipeline Service->>Data Store: Save Pipeline Config
-    
-    Client->>API Gateway: Run Pipeline
-    API Gateway->>Execution Service: Start Execution
-    Execution Service->>Data Store: Create Execution Record
-    
-    Execution Service->>ML Services: Process Stages
-    ML Services->>Data Store: Read/Write Data
-    ML Services-->>Execution Service: Stage Results
-    
-    Execution Service->>Data Store: Update Execution Status
-    Execution Service-->>Client: Execution Results
+erDiagram
+    ORGANIZATION ||--o{ ORG_MEMBER : has
+    ORGANIZATION ||--o{ ORG_INVITATION : issues
+    USER ||--o{ ORG_MEMBER : joins
+    USER ||--o{ OAUTH_ACCOUNT : links
+    ORGANIZATION ||--o{ TEAM : owns
+    USER ||--o{ TEAM_MEMBER : joins
+    TEAM ||--o{ TEAM_MEMBER : has
+    TEAM ||--o{ PROJECT : contains
+
+    ORGANIZATION ||--o{ API_KEY : scopes
+    ORGANIZATION ||--o| SUBSCRIPTION : holds
+    PLAN ||--o{ SUBSCRIPTION : defines
+    ORGANIZATION ||--o{ USAGE_EVENT : emits
+    ORGANIZATION ||--o{ USAGE_ROLLUP : aggregates
+    ORGANIZATION ||--o{ OUTBOX_EVENT : publishes
+
+    PROJECT ||--o{ DATA_CONNECTOR : connects
+    PROJECT_SECRET ||--o{ DATA_CONNECTOR : credentials
+    PROJECT ||--o{ DATASET : registers
+    DATASET ||--o{ DATASET_VERSION : versions
+    PROJECT ||--o{ PIPELINE : configures
+    PIPELINE ||--o{ PIPELINE_EXECUTION : runs
+    PROJECT ||--o{ LINEAGE_EDGE : tracks
+
+    PROJECT ||--o{ ML_MODEL : hosts
+    ML_MODEL ||--o{ MODEL_VERSION : snapshots
+    MODEL_VERSION ||--o{ MODEL_DEPLOYMENT : deploys
+
+    PROJECT ||--o{ COMPUTE_POOL : allocates
+    PROJECT ||--o{ ALERT_RULE : monitors
+    ALERT_RULE ||--o{ ALERT_INCIDENT : triggers
+    PROJECT ||--o{ PROJECT_SECRET : vaults
+
+    ORGANIZATION ||--o{ NOTIFICATION : scopes
+    USER ||--o{ NOTIFICATION : receives
+    ORGANIZATION ||--o{ NOTIFICATION_PREFERENCE : scopes
+    USER ||--o{ NOTIFICATION_PREFERENCE : configures
+    PROJECT ||--o{ ARTIFACT : stores
 ```
 
-### Data Ingestion Flow
+## 3. End-to-End Platform Flow Map
+
+Every cross-service runtime flow connects as an end-to-end chain. See [System Workflows](/docs/architecture/workflows) for detailed sequence diagrams and state machines across all 10 workflows.
 
 ```mermaid
-sequenceDiagram
-    participant Data Source
-    participant Ingestion Service
-    participant Validation Service
-    participant Storage Service
-    participant Metadata Service
-    
-    Data Source->>Ingestion Service: Raw Data
-    Ingestion Service->>Validation Service: Validate Schema
-    Validation Service-->>Ingestion Service: Validation Results
-    
-    Ingestion Service->>Storage Service: Store Processed Data
-    Ingestion Service->>Metadata Service: Update Metadata
-    
-    Metadata Service-->>Ingestion Service: Confirmation
-    Ingestion Service-->>Data Source: Ingestion Complete
+flowchart LR
+    W1["WF1: Auth, OTP, OAuth & RLS"] --> W2["WF2: Org/Team RBAC & Proxied Avatars"]
+    W2 --> W3["WF3: Segregated Artifact Storage & Multipart"]
+    W3 --> W4["WF4: Vaulted Connectors & Sync"]
+    W4 --> W5["WF5: Streaming Pipeline, Checkpoints & DLQ"]
+    W5 --> W6["WF6: Bidirectional Provenance Lineage"]
+    W6 --> W7["WF7: Model Hub, Deployments & Inference"]
+    W5 --> W8["WF8: Observability, Alerts & Secrets"]
+    W5 --> W9["WF9: Inbox, Failed-Run Emails & Webhooks"]
+    W5 --> W10["WF10: Metering, Quotas & Stripe Billing"]
+    W3 --> W10
 ```
 
-## Service Interactions
+## 4. Canonical CI/CD & GHCR Rollout
 
-### Service Dependencies
+All four core services enforce automated PR governance (`pr-checks.yml`) and CI quality + container validation gates (`ci.yml`) before publishing immutable lowercase GHCR images (`ghcr.io/xether-ai/...`) on `main`:
 
 ```mermaid
-graph LR
-    subgraph "Layer 1 - Foundation"
-        META[Metadata Store]
-        DATA[Data Storage]
-        QUEUE[Message Queue]
-        CACHE[Cache Layer]
-    end
-    
-    subgraph "Layer 2 - Core Services"
-        PIPELINE[Pipeline Service]
-        DATASET[Dataset Service]
-        EXECUTION[Execution Service]
-        ML[ML Services]
-    end
-    
-    subgraph "Layer 3 - Interface"
-        GATEWAY[API Gateway]
-        WEB[Web Interface]
-        SDK[SDKs]
-    end
-    
-    PIPELINE --> META
-    PIPELINE --> QUEUE
-    DATASET --> META
-    DATASET --> DATA
-    EXECUTION --> META
-    EXECUTION --> CACHE
-    ML --> META
-    ML --> DATA
-    
-    GATEWAY --> PIPELINE
-    GATEWAY --> DATASET
-    GATEWAY --> EXECUTION
-    GATEWAY --> ML
-    
-    WEB --> GATEWAY
-    SDK --> GATEWAY
+flowchart LR
+    Push["GitHub Push / PR"] -->|"PR Title Check (pr-checks.yml)"| Gate["Quality Workflows (ci.yml)"]
+    Gate -->|"Main Frontend (refinements / main)"| FECI["tsc + eslint + next build + UID 1001 Image"]
+    Gate -->|"Main Backend (feat / main)"| BECI["ruff + mypy + 27 pytest suites + Alembic FORCE RLS Check"]
+    Gate -->|"Main Pipeline (feat / main)"| PICI["ruff + mypy + pytest + UID 1000 Polars/DuckDB Image"]
+    Gate -->|"Artifact Storage (feat / main)"| STCI["go vet + go test -race + SQL Migration Up/Down"]
+    FECI -->|"main branch lowercase image tag"| GHCR["GHCR (ghcr.io/xether-ai/*)"]
+    BECI -->|"main branch lowercase image tag"| GHCR
+    PICI -->|"main branch lowercase image tag"| GHCR
+    STCI -->|"main branch lowercase image tag"| GHCR
+    GHCR -->|"Compose / Kubernetes Rollout"| Runtime["Internal VPC (Postgres, Redis, NATS, MinIO)"]
 ```
 
-### Communication Patterns
+## 5. Architecture Decisions (ADRs)
 
-**Synchronous Communication**
-- REST API calls between services
-- gRPC for high-performance internal communication
-- Request-response pattern for immediate results
-
-**Asynchronous Communication**
-- Message queues for decoupled processing
-- Event streaming for real-time updates
-- Pub/sub pattern for broadcast notifications
-
-**Data Access Patterns**
-- Read-through/write-through caching
-- Eventual consistency for distributed data
-- Optimistic concurrency control for updates
-
-## Scalability Architecture
-
-### Horizontal Scaling
-
-```mermaid
-graph TB
-    subgraph "Load Balancer"
-        LB[Load Balancer]
-    end
-    
-    subgraph "API Gateway Cluster"
-        GW1[Gateway 1]
-        GW2[Gateway 2]
-        GW3[Gateway N]
-    end
-    
-    subgraph "Service Clusters"
-        subgraph "Pipeline Service"
-            PS1[Pipeline 1]
-            PS2[Pipeline 2]
-            PS3[Pipeline N]
-        end
-        
-        subgraph "Execution Service"
-            ES1[Execution 1]
-            ES2[Execution 2]
-            ES3[Execution N]
-        end
-        
-        subgraph "ML Services"
-            ML1[ML 1]
-            ML2[ML 2]
-            ML3[ML N]
-        end
-    end
-    
-    subgraph "Data Layer"
-        subgraph "Database Cluster"
-            DB1[Primary DB]
-            DB2[Replica 1]
-            DB3[Replica N]
-        end
-        
-        subgraph "Cache Cluster"
-            CACHE1[Cache 1]
-            CACHE2[Cache 2]
-            CACHE3[Cache N]
-        end
-    end
-    
-    LB --> GW1
-    LB --> GW2
-    LB --> GW3
-    
-    GW1 --> PS1
-    GW1 --> PS2
-    GW2 --> ES1
-    GW2 --> ES2
-    GW3 --> ML1
-    GW3 --> ML2
-    
-    PS1 --> DB1
-    ES1 --> DB2
-    ML1 --> DB3
-    
-    PS1 --> CACHE1
-    ES1 --> CACHE2
-    ML1 --> CACHE3
-```
-
-### Auto-Scaling Strategies
-
-**Pod Auto-Scaling**
-- Horizontal Pod Autoscaler (HPA) based on CPU/memory usage
-- Custom metrics for queue length and request rate
-- Predictive scaling based on historical patterns
-
-**Cluster Auto-Scaling**
-- Node auto-scaling based on resource utilization
-- Cluster autoscaler for dynamic node provisioning
-- Spot instance optimization for cost efficiency
-
-**Database Scaling**
-- Read replicas for read-heavy workloads
-- Sharding for write-heavy workloads
-- Connection pooling and query optimization
-
-## High Availability Design
-
-### Fault Tolerance
-
-```mermaid
-graph TB
-    subgraph "Primary Region"
-        subgraph "Active Services"
-            ACTIVE[Active Services]
-            PRIMARY_DB[Primary Database]
-            PRIMARY_QUEUE[Primary Queue]
-        end
-    end
-    
-    subgraph "Secondary Region"
-        subgraph "Standby Services"
-            STANDBY[Standby Services]
-            REPLICA_DB[Replica Database]
-            REPLICA_QUEUE[Replica Queue]
-        end
-    end
-    
-    subgraph "Health Monitoring"
-        HEALTH[Health Monitor]
-        FAILOVER[Failover Controller]
-    end
-    
-    ACTIVE --> HEALTH
-    STANDBY --> HEALTH
-    
-    HEALTH --> FAILOVER
-    FAILOVER --> STANDBY
-    
-    PRIMARY_DB -.-> REPLICA_DB
-    PRIMARY_QUEUE -.-> REPLICA_QUEUE
-```
-
-### Disaster Recovery
-
-**Backup Strategies**
-- Automated daily backups of all data
-- Point-in-time recovery capability
-- Cross-region backup replication
-- Backup validation and restoration testing
-
-**Recovery Procedures**
-- Automated failover to secondary region
-- Graceful degradation during outages
-- Data consistency validation
-- Service health monitoring
-
-**RTO/RPO Targets**
-- Recovery Time Objective (RTO): < 15 minutes
-- Recovery Point Objective (RPO): < 5 minutes
-- Service availability: 99.9% uptime
-- Data durability: 99.999999999%
-
-## Security Architecture
-
-### Defense in Depth
-
-```mermaid
-graph TB
-    subgraph "Network Security"
-        WAF[Web Application Firewall]
-        DDoS[DDoS Protection]
-        VPC[Virtual Private Cloud]
-    end
-    
-    subgraph "Application Security"
-        AUTH[Authentication]
-        AUTHZ[Authorization]
-        ENCRYPT[Encryption]
-    end
-    
-    subgraph "Data Security"
-        ENCRYPT_REST[Encryption at Rest]
-        ENCRYPT_TRANS[Encryption in Transit]
-        KEY_MANAGE[Key Management]
-    end
-    
-    subgraph "Monitoring Security"
-        AUDIT[Audit Logging]
-        MONITOR[Security Monitoring]
-        ALERT[Security Alerts]
-    end
-    
-    WAF --> AUTH
-    DDoS --> VPC
-    AUTH --> AUTHZ
-    AUTHZ --> ENCRYPT
-    ENCRYPT --> ENCRYPT_REST
-    ENCRYPT_TRANS --> KEY_MANAGE
-    KEY_MANAGE --> AUDIT
-    AUDIT --> MONITOR
-    MONITOR --> ALERT
-```
-
-### Security Controls
-
-**Authentication & Authorization**
-- OAuth 2.0 and OpenID Connect
-- Role-based access control (RBAC)
-- Attribute-based access control (ABAC)
-- Multi-factor authentication (MFA)
-
-**Data Protection**
-- AES-256 encryption for data at rest
-- TLS 1.3 for data in transit
-- Customer-managed encryption keys
-- Data masking and tokenization
-
-**Network Security**
-- VPC with private subnets
-- Network security groups and firewalls
-- DDoS protection and rate limiting
-- VPN and private connectivity
-
-**Compliance & Auditing**
-- SOC 2 Type II compliance
-- GDPR and CCPA compliance
-- Comprehensive audit trails
-- Regular security assessments
-
-## Performance Architecture
-
-### Performance Optimization
-
-**Caching Strategy**
-- Multi-level caching (browser, CDN, application, database)
-- Cache invalidation and refresh policies
-- Distributed cache with consistent hashing
-- Cache warming and preloading
-
-**Database Optimization**
-- Query optimization and indexing
-- Connection pooling and load balancing
-- Read replicas for query distribution
-- Partitioning and sharding strategies
-
-**Network Optimization**
-- Content delivery network (CDN)
-- Compression and minification
-- HTTP/2 and HTTP/3 support
-- Geographic load balancing
-
-### Monitoring and Observability
-
-**Metrics Collection**
-- Application performance metrics (APM)
-- Infrastructure metrics (CPU, memory, network)
-- Business metrics (pipeline success rate, data volume)
-- Custom metrics and SLA monitoring
-
-**Logging and Tracing**
-- Structured logging with correlation IDs
-- Distributed tracing across services
-- Log aggregation and analysis
-- Real-time log streaming and alerting
-
-**Health Monitoring**
-- Service health checks and dependency monitoring
-- Synthetic transactions for end-to-end testing
-- Performance baselines and anomaly detection
-- Automated remediation for common issues
-
-## Technology Stack
-
-### Core Technologies
-
-**Container Orchestration**
-- Kubernetes for container management
-- Helm for application packaging
-- Istio for service mesh
-- Prometheus for monitoring
-
-**Data Storage**
-- PostgreSQL for relational data
-- Apache Cassandra for time-series data
-- Redis for caching and session storage
-- Apache Kafka for event streaming
-
-**Machine Learning**
-- TensorFlow and PyTorch for model training
-- MLflow for model lifecycle management
-- Apache Spark for distributed processing
-- Jupyter for interactive development
-
-**Development Tools**
-- Go for high-performance services
-- Python for data processing and ML
-- TypeScript for web applications
-- Docker for containerization
-
-### Infrastructure Components
-
-**Cloud Providers**
-- AWS for primary deployment
-- Google Cloud Platform for ML workloads
-- Azure for enterprise customers
-- Multi-cloud strategy for vendor diversity
-
-**Monitoring & Observability**
-- Prometheus and Grafana for metrics
-- ELK Stack for logging
-- Jaeger for distributed tracing
-- PagerDuty for incident management
-
-**Security Tools**
-- HashiCorp Vault for secrets management
-- Falco for runtime security
-- OWASP ZAP for security testing
-- Cloudflare for DDoS protection
-
-## Deployment Architecture
-
-### Environment Strategy
-
-```mermaid
-graph TB
-    subgraph "Development"
-        DEV_K8S[Dev Cluster]
-        DEV_DB[Dev Database]
-        DEV_CACHE[Dev Cache]
-    end
-    
-    subgraph "Staging"
-        STAGE_K8S[Staging Cluster]
-        STAGE_DB[Staging Database]
-        STAGE_CACHE[Staging Cache]
-    end
-    
-    subgraph "Production"
-        PROD_K8S[Prod Cluster]
-        PROD_DB[Prod Database]
-        PROD_CACHE[Prod Cache]
-    end
-    
-    subgraph "CI/CD Pipeline"
-        CI[Continuous Integration]
-        CD[Continuous Deployment]
-        TEST[Automated Testing]
-        SECURITY[Security Scanning]
-    end
-    
-    CI --> TEST
-    TEST --> SECURITY
-    SECURITY --> CD
-    
-    CD --> DEV_K8S
-    CD --> STAGE_K8S
-    CD --> PROD_K8S
-    
-    DEV_K8S --> DEV_DB
-    DEV_K8S --> DEV_CACHE
-    
-    STAGE_K8S --> STAGE_DB
-    STAGE_K8S --> STAGE_CACHE
-    
-    PROD_K8S --> PROD_DB
-    PROD_K8S --> PROD_CACHE
-```
-
-### Deployment Strategies
-
-**Blue-Green Deployment**
-- Zero-downtime deployments
-- Instant rollback capability
-- Traffic shifting between environments
-- Health checks and validation
-
-**Canary Deployment**
-- Gradual traffic rollout
-- Performance monitoring during rollout
-- Automated rollback on issues
-- A/B testing capabilities
-
-**Feature Flags**
-- Dynamic feature enablement
-- Gradual feature rollout
-- Emergency feature disable
-- User-based targeting
-
-## Future Architecture Evolution
-
-### Planned Enhancements
-
-**Edge Computing**
-- Edge processing for IoT data
-- Local inference for low-latency applications
-- Federated learning capabilities
-- Edge-to-cloud synchronization
-
-**AI-Powered Operations**
-- Intelligent auto-scaling
-- Predictive maintenance
-- Anomaly detection and self-healing
-- Automated performance optimization
-
-**Advanced Security**
-- Zero-trust architecture implementation
-- Homomorphic encryption for secure computation
-- Quantum-resistant cryptography
-- Advanced threat detection
-
-**Multi-Cloud Federation**
-- Cross-cloud workload orchestration
-- Unified identity and access management
-- Global data synchronization
-- Disaster recovery across clouds
-
-This system overview provides a comprehensive understanding of the Xether AI platform's architecture, design principles, and operational characteristics. The platform is built to scale, be secure, and provide reliable data processing and ML capabilities to organizations of all sizes.
+- **ADR-0001 (Prefect 3 & JetStream):** Keep and harden the Prefect 3 orchestration bridge backed by NATS JetStream durable pull workers for fair concurrency and checkpoint recovery.
+- **ADR-0002 (Analytics Seam v1 to v2):** Run v1 analytics rollups on PostgreSQL and DuckDB over Parquet with an abstract sink interface for ClickHouse OLAP in v2.
+- **ADR-0003 (FastAPI Auth, FORCE RLS & UUID Strategy):** Enforce JWT/OAuth2/API-Key auth in FastAPI with Redis `jti` revocation, Postgres `FORCE ROW LEVEL SECURITY` (`app.current_org_id`), and uniform `public_id` UUIDs.
+- **ADR-0004 (Large-Blob Streaming & Integrity):** Combine Polars `LazyFrame` streaming, DuckDB disk spill, and Go-coordinated SHA-256 S3 multipart transfers without loading multi-GB files into memory.
+- **ADR-0005 (Canonical GitHub Actions CI):** Standardize all build, test, migration, and security gates on GitHub Actions.
+- **ADR-0006 (Native Dev + CI Docker Prod):** Run lightweight native toolchains locally while validating non-root Docker images and pushing immutable GHCR artifacts in CI.

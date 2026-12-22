@@ -1,0 +1,304 @@
+---
+title: System Workflows
+description: End-to-end architectural workflows across Auth, RBAC, Storage, Connectors, Pipelines, Lineage, Models, Observability, Notifications, and Stripe Billing
+---
+
+# Platform Architectural Workflows
+
+This specification documents all 10 end-to-end runtime workflows across the implemented Xether AI platform (Phases 1-6b).
+
+## Workflow 1: Multi-Stage Auth, Email OTP, OAuth/SSO & Postgres FORCE RLS
+
+How user sessions, OAuth logins, hashed API keys, email verification OTPs, and tenant isolation execute on every request:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as Client (Main Frontend / CLI)
+    participant API as Main Backend (FastAPI Auth & Deps)
+    participant Redis as Redis 7 (jti Revocation, OTP & EmailQueue)
+    participant IdP as OAuth2 / Enterprise SSO Provider
+    participant PG as PostgreSQL 16 (users, oauth_accounts, FORCE RLS)
+
+    alt Email/Password or OTP Signup & Email Change
+        Client->>API: POST /api/v1/auth/* or /api/v1/users/me/email-change
+        API->>Redis: Store hashed 6-digit OTP (TTL 600s) & enqueue verification email
+        Client->>API: Verify OTP code
+        API->>PG: Set email_verified_at / apply verified email & commit
+    else Backend-Owned OAuth2 / Enterprise SSO
+        Client->>API: GET /api/v1/auth/oauth/{provider}/start
+        API->>Redis: Store CSRF state token
+        API-->>Client: Redirect to IdP Consent Screen
+        IdP-->>API: Callback with authorization code + state
+        API->>PG: Upsert User + OAuthAccount (mark has_password appropriately)
+    end
+
+    Client->>API: Authenticated Request (HttpOnly Cookie, Bearer JWT, or X-API-Key + X-Org-Id)
+    API->>Redis: Verify jti not revoked & check hashed key cache
+    API->>PG: Verify OrgMember / TeamMember RBAC role
+    API->>PG: BEGIN TX and SET LOCAL app.current_org_id = org_id
+    PG-->>API: Rows isolated strictly to org_id via FORCE RLS
+    API-->>Client: 200 OK
+```
+
+## Workflow 2: Organization & Team RBAC, Email Invitations & Proxied Avatars
+
+How workspaces manage 5-tier org/team RBAC, invite existing org members into teams, and serve user avatars cleanly without direct S3 exposure:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Admin as Workspace Owner / Admin
+    participant Member as Invited User
+    participant API as Main Backend (/orgs & /users/me/avatar)
+    participant Redis as Redis EmailWorker Queue
+    participant Store as Artifact Storage (Go HTTP/gRPC)
+    participant S3 as MinIO Bucket (user-avatars)
+
+    Admin->>API: POST /api/v1/orgs/{id}/invitations (email, role)
+    API->>Redis: Enqueue org_invite email with signed invite token
+    Member->>API: POST /api/v1/orgs/invitations/accept (token)
+    API->>API: Insert OrgMember (enforce org membership before team invite)
+    Admin->>API: POST /api/v1/teams/{id}/members (must already be OrgMember)
+
+    Note over Member,S3: Backend-Proxied Profile Avatar Flow (max 5 MB, zero direct browser-to-storage traffic)
+    Member->>API: PUT /api/v1/users/me/avatar (multipart image)
+    API->>API: Validate MIME type & <= AVATAR_MAX_BYTES (5 MB)
+    API->>Store: Authenticated upload to bucket "user-avatars"
+    Store->>S3: Store object under users/{user_public_id}/avatar
+    Member->>API: GET /api/v1/users/{id}/avatar
+    API->>Store: Fetch avatar stream via internal service token
+    API-->>Member: 200 OK image stream (Cache-Control headers)
+```
+
+## Workflow 3: Artifact Storage Bucket Segregation & Brokered Multipart Ingestion
+
+How Artifact Storage isolates 5 object domains and coordinates multi-GB uploads without buffering bytes in API RAM:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as Client (Web UI / SDK / Pipeline Worker)
+    participant API as Main Backend (/api/v1/artifacts)
+    participant Store as Artifact Storage (Go gRPC 9090)
+    participant PG as PostgreSQL (artifacts & quotas)
+    participant S3 as MinIO / S3 (5 Segregated Buckets)
+    participant NATS as NATS JetStream (metering.>)
+
+    Note over Store,S3: Segregated Buckets: datasets | models | user-avatars | pipeline-checkpoints | artifacts
+    Client->>API: POST /api/v1/artifacts/multipart/initiate (project_id, size_bytes, sha256)
+    API->>API: Check Project RBAC & Plan max_storage_bytes
+    API->>Store: Auth gRPC InitiateMultipart (Service JWT with org_id & bucket)
+    Store->>PG: Atomic quota check (used_bytes + size_bytes <= org_quota_bytes)
+    alt Quota Exceeded
+        Store-->>API: gRPC RESOURCE_EXHAUSTED
+        API-->>Client: 413 Quota Exceeded
+    else Reserved
+        Store->>S3: CreateMultipartUpload (org_id/project_id/artifact_id)
+        Store-->>API: artifact_id + upload_id
+        API-->>Client: 200 OK
+        loop Chunk Part (64MB-256MB)
+            Client->>API: Request presigned part URL
+            API->>Store: gRPC GetMultipartPartURL
+            Store-->>Client: Short-lived presigned S3 PUT URL
+            Client->>S3: Direct streaming PUT chunk
+        end
+        Client->>API: POST /api/v1/artifacts/multipart/complete (parts + SHA-256)
+        API->>Store: gRPC CompleteMultipartUpload + HeadObject verify
+        Store->>PG: Mark READY & increment org used_bytes
+        Store->>NATS: Emit UsageEvent (storage_bytes_added)
+        API-->>Client: 200 OK DatasetVersion registered
+    end
+```
+
+## Workflow 4: Data Connectors, Shared Fernet Vault & Default Ingest Sync
+
+How external sources store encrypted credentials in `ProjectSecret`, sync via a default or custom ingest pipeline, and emit provenance:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User as Project Engineer
+    participant API as Main Backend (/connectors)
+    participant PG as PostgreSQL (data_connectors, project_secrets, outbox_events)
+    participant Pipe as Main Pipeline (shared VAULT_ENCRYPTION_KEY)
+    participant Ext as External Source (Postgres / S3 / REST)
+
+    User->>API: POST /api/v1/connectors (source config + secret credentials)
+    API->>PG: Encrypt credentials into ProjectSecret + link secret_id + auto-provision default ingest Pipeline
+    User->>API: POST /api/v1/connectors/{id}/sync
+    API->>PG: TX: Insert PipelineExecution (PENDING) + OutboxEvent (pipeline.tasks + connector_id)
+    API-->>User: 202 Accepted (execution_id)
+
+    Pipe->>Pipe: Consume JetStream task & decrypt secret_ref via shared Fernet VAULT_ENCRYPTION_KEY
+    Pipe->>Ext: Stream source extract with incremental cursor
+    Pipe->>Pipe: Write Parquet output via ArtifactStorageBroker (bucket "datasets")
+    Pipe-->>API: JetStream pipeline.events.completed (target_dataset_id, connector_id)
+    API->>PG: Update DataConnector.last_synced_at & record LineageEdge (connector -> pipeline -> dataset)
+```
+
+## Workflow 5: Streaming Pipeline Execution, Broker Checkpoints, SSE & DLQ State Machine
+
+How `Main Pipeline` executes large datasets without OOM using Polars and DuckDB, checkpoints via `ArtifactStorageBroker`, streams live SSE progress, and handles retries or DLQ transitions:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant FE as Main Frontend (SSE Subscriber)
+    participant API as Main Backend (pipeline_consumer & Redis)
+    participant NATS as NATS JetStream
+    participant Worker as Main Pipeline Pull Worker
+    participant Broker as ArtifactStorageBroker -> Artifact Storage
+    participant Engine as Prefect 3 + Polars Lazy / DuckDB Spill
+
+    Worker->>NATS: Pull task (tenant fair cap + global worker pool)
+    Worker->>Engine: Run stages + periodic msg.in_progress() heartbeat
+    loop Each Pipeline Stage
+        Engine->>Broker: Stream input & write stage checkpoint (bucket "pipeline-checkpoints")
+        Engine->>NATS: Emit pipeline.events.progress (stage, percent, bytes)
+        NATS->>API: Handle progress update -> publish JSON to Redis SSE channel
+        API-->>FE: SSE frame (execution progress + stage_states)
+    end
+    alt Succeeded
+        Engine->>NATS: Emit pipeline.events.completed + UsageEvent (compute_seconds, bytes)
+        Worker->>NATS: msg.ack()
+    else Transient Error
+        Worker->>NATS: msg.nak(delay=backoff) (resumes from last broker checkpoint)
+    else Max Retries Exhausted
+        Worker->>NATS: Publish pipeline.dlq + pipeline.events.failed + partial UsageEvent
+        Worker->>NATS: msg.term()
+    end
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : Execution + Outbox committed
+    PENDING --> QUEUED : Outbox relay published to JetStream
+    QUEUED --> RUNNING : Pull worker acquired + heartbeat active
+    RUNNING --> RUNNING : Stage completed & checkpointed via Broker
+    RUNNING --> RETRYING : Transient error + backoff scheduled
+    RETRYING --> RUNNING : Worker resumes from checkpoint manifest
+    RUNNING --> COMPLETED : Sink & lineage verified
+    RUNNING --> CANCELLED : Cooperative cancel requested
+    RETRYING --> FAILED_DLQ : Max retries exhausted -> pipeline.dlq
+    COMPLETED --> [*]
+    CANCELLED --> [*]
+    FAILED_DLQ --> [*]
+```
+
+## Workflow 6: Bidirectional Provenance Lineage Graph
+
+How `lineage_edges` connects connectors, pipelines, datasets, ML models, and deployments into a project DAG:
+
+```mermaid
+flowchart LR
+    Conn["Connector (Postgres / S3 / REST)"] -->|"syncs_into"| Pipe["Ingest / Transform Pipeline"]
+    Pipe -->|"produces"| DS["Dataset / DatasetVersion"]
+    DS -->|"trains"| Model["MLModel / ModelVersion"]
+    Model -->|"serves"| Dep["ModelDeployment"]
+    FE["UI Lineage Query"] -->|"GET /api/v1/audit/lineage/{type}/{id}"| BFS["Backend BFS Subgraph Traversal (RLSPolicy)"]
+    BFS -->|"Upstream + Downstream Nodes & Edges"| FE
+```
+
+## Workflow 7: Model Hub, Proxied Uploads, Deployments & Inference Playground
+
+How model artifacts up to 100 MB upload safely into `Artifact Storage`, promote across stages, deploy to environments, and execute SSRF-guarded inference tests:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Eng as ML Engineer
+    participant API as Main Backend (/models & /deployments)
+    participant Store as Artifact Storage (bucket "models")
+    participant PG as PostgreSQL (ml_models, model_versions, model_deployments)
+    participant Runtime as SSRF-Validated Serving Runtime
+
+    Eng->>API: POST /api/v1/models/{id}/versions (multipart file <= 100 MB OR external artifact_uri)
+    alt Proxied Model Artifact Upload
+        API->>Store: Authenticated stream upload to bucket "models"
+        Store-->>API: storage object key + sha256
+    end
+    API->>PG: Create ModelVersion + record LineageEdge (dataset -> trains -> model)
+
+    Eng->>API: POST /api/v1/deployments (model_version_id, environment, runtime_url)
+    API->>API: validate_public_runtime_url() (blocks localhost, private CIDRs, metadata IPs)
+    Eng->>API: POST /api/v1/deployments/{id}/predict (JSON payload)
+    API->>Runtime: Timed HTTPS POST inference request
+    Runtime-->>API: Predictions + latency_ms
+    API-->>Eng: Playground response (structured result & status)
+```
+
+## Workflow 8: Observability, Compute Pools, Alert Incidents & Secret Vault
+
+How workspace compute quotas, real-time alert incidents, and Fernet-encrypted project secrets operate under project RBAC:
+
+```mermaid
+flowchart TD
+    UI["Project Observability & Settings UI"] -->|"GET /projects/{id}/overview & analytics"| API["Main Backend Observability & Analytics"]
+    UI -->|"CRUD Compute Pools"| Pools["compute_pools (max_workers, cpu/memory quotas, is_active)"]
+    UI -->|"Evaluate / Ack Alert Rules"| Alerts["alert_rules -> alert_incidents (open / acknowledged / resolved)"]
+    UI -->|"Create / Rotate / Delete Secret"| Vault["project_secrets (Fernet encrypted; masked preview only on read)"]
+    Pools --> PG["PostgreSQL FORCE RLS (org_id, project_id)"]
+    Alerts --> PG
+    Vault --> PG
+    Alerts -->|"Incident Trigger"| Notif["Notification Service (Workflow 9)"]
+```
+
+## Workflow 9: Notifications Inbox, Failed-Run Emails & Webhook Outbox
+
+How terminal `Main Pipeline` runs and test alerts route cleanly to the Header Bell, asynchronous Redis `EmailWorker`, and SSRF-checked webhook endpoints:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Cons as Main Backend pipeline_consumer
+    participant Notif as notification_service
+    participant PG as PostgreSQL (notifications, preferences, outbox_events)
+    participant Redis as Redis xether:email:queue (EmailWorker)
+    participant SMTP as SMTP Relay
+    participant UI as TopBar Bell & /account/notifications
+
+    Cons->>Notif: notify_pipeline_terminal_event(execution, org_id)
+    Notif->>PG: Resolve active owners/admins (+ triggering user) & NotificationPreference
+    alt in_app_enabled and category enabled
+        Notif->>PG: Insert Notification row
+    end
+    alt webhook_url configured (SSRF-validated)
+        Notif->>PG: TX: Enqueue OutboxEvent (subject notifications.dispatch)
+    end
+    alt Execution FAILED / FAILED_DLQ and email_enabled
+        Notif->>Redis: enqueue_templated_email("workspace_alert")
+        Redis->>SMTP: Async EmailWorker renders HTML/TXT & sends alert
+    else Execution COMPLETED
+        Note over Notif: allow_email = False (never spams email on routine successful runs)
+    end
+    UI->>Notif: GET /api/v1/notifications/ & PATCH /{id}/read
+    Notif-->>UI: Unread badge count + filtered inbox items
+```
+
+## Workflow 10: Idempotent Metering, Entitlement Gates & Stripe Billing Upgrade
+
+How compute and storage usage avoids double counting, enforces subscription caps, and upgrades plans via Stripe Checkout and Billing Portal:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Prod as Main Pipeline / Artifact Storage
+    participant NATS as NATS JetStream (metering.>)
+    participant Meter as Metering Consumer (Main Backend)
+    participant API as Main Backend (/billing & /webhooks)
+    participant PG as PostgreSQL (usage_events, plans, subscriptions)
+    participant Owner as Org Owner / Admin (/org/settings)
+    participant Stripe as Stripe Checkout, Portal & Webhooks
+
+    Prod->>NATS: Publish UsageEvent (org_id, metric, quantity, idempotency_key)
+    Meter->>PG: INSERT INTO usage_events ON CONFLICT (idempotency_key) DO NOTHING
+    Meter->>PG: Update usage_rollups & compare Subscription Plan limits
+
+    Owner->>Owner: Inspect Plan Catalog (GET /api/v1/billing/plans, Monthly/Annual toggle)
+    Owner->>API: POST /api/v1/billing/checkout (pro / enterprise)
+    API->>Stripe: Create Checkout Session
+    Stripe-->>Owner: Redirect to Checkout -> Webhook checkout.session.completed
+    API->>PG: Verify Stripe signature, dedup stripe_webhook_events & activate Subscription
+    Owner->>API: POST /api/v1/billing/portal -> Manage invoices & payment methods
+```
